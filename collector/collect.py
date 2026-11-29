@@ -17,6 +17,7 @@ import calendar
 import contextlib
 import json
 import os
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -35,6 +36,7 @@ CACHE_DIR = HOME / ".cache/opencode-meter"
 STATE_DB = CACHE_DIR / "history.sqlite"
 USAGE_JSON = CACHE_DIR / "usage.json"
 CONSOLE_COOKIES = CACHE_DIR / "console_cookies.json"
+CONFIG_JSON = HOME / ".config/opencode-meter/config.json"
 OPENCODE_ACCOUNT = HOME / ".local/share/opencode/account.json"
 OPENCODE_DB = HOME / ".local/share/opencode/opencode.db"
 
@@ -496,6 +498,7 @@ def local_stats(days: int = 28, month_days: int = 30, chart_days: int = 14) -> d
     """Tokens par jour, modèles, projets et heures de consommation."""
     result = {
         "tokens": [],
+        "days": [],
         "weekday": [],
         "weekend_ratio": None,
         "active_days_per_week": None,
@@ -505,13 +508,16 @@ def local_stats(days: int = 28, month_days: int = 30, chart_days: int = 14) -> d
         "habit_ratio": None,
         "models": [],
         "projects": [],
+        "free_models": [],
+        "free_tokens": 0,
+        "paid_tokens": 0,
+        "free_share": 0.0,
         "hourly": [0] * 24,
     }
     if not OPENCODE_DB.exists():
         return result
 
     now = datetime.now(UTC)
-    since_ms = int((now - timedelta(days=days)).timestamp() * 1000)
     month_ms = int((now - timedelta(days=month_days)).timestamp() * 1000)
     tokens_expr = (
         "COALESCE(json_extract(data,'$.tokens.input'),0)"
@@ -522,37 +528,26 @@ def local_stats(days: int = 28, month_days: int = 30, chart_days: int = 14) -> d
     try:
         con = sqlite3.connect(f"file:{OPENCODE_DB}?mode=ro", uri=True, timeout=3)
         try:
-            daily = con.execute(
+            # Un seul balayage des messages, découpé par jour, modèle et heure :
+            # les agrégats (jour, modèle, projet, heure de pointe, gratuits)
+            # sont ensuite calculés en Python.
+            rows = con.execute(
                 f"""SELECT date(time_created/1000,'unixepoch','localtime') AS d,
-                           SUM({tokens_expr})
+                           json_extract(data,'$.model.id') AS m,
+                           CAST(strftime('%H', time_created/1000,'unixepoch','localtime') AS INTEGER) AS h,
+                           session_id,
+                           SUM({tokens_expr}) AS t,
+                           COUNT(*) AS n
                     FROM session_message
                     WHERE type='assistant' AND time_created >= ?
                       AND json_extract(data,'$.model.providerID') = 'opencode-go'
-                      AND json_extract(data,'$.model.id') NOT LIKE '%-free'
-                    GROUP BY d ORDER BY d""",
-                (since_ms,),
-            ).fetchall()
-            models = con.execute(
-                f"""SELECT json_extract(data,'$.model.id') AS m,
-                           SUM({tokens_expr}) AS t
-                    FROM session_message
-                    WHERE type='assistant' AND time_created >= ?
                       AND json_extract(data,'$.model.id') IS NOT NULL
-                      AND json_extract(data,'$.model.providerID') = 'opencode-go'
-                      AND json_extract(data,'$.model.id') NOT LIKE '%-free'
-                    GROUP BY m ORDER BY t DESC LIMIT 5""",
+                    GROUP BY d, m, h, session_id""",
                 (month_ms,),
             ).fetchall()
-            hourly = con.execute(
-                f"""SELECT CAST(strftime('%H', time_created/1000,'unixepoch','localtime') AS INTEGER) AS h,
-                           SUM({tokens_expr})
-                    FROM session_message
-                    WHERE type='assistant' AND time_created >= ?
-                      AND json_extract(data,'$.model.providerID') = 'opencode-go'
-                      AND json_extract(data,'$.model.id') NOT LIKE '%-free'
-                    GROUP BY h""",
-                (month_ms,),
-            ).fetchall()
+            directories = {
+                row[0]: row[1] for row in con.execute("SELECT id, directory FROM session_v2")
+            }
             projects = con.execute(
                 """SELECT directory,
                           SUM(tokens_input + tokens_output + tokens_reasoning) AS t
@@ -568,12 +563,42 @@ def local_stats(days: int = 28, month_days: int = 30, chart_days: int = 14) -> d
     except sqlite3.Error:
         return result
 
-    for day, tokens in daily:
-        if day:
-            result["tokens"].append({"date": day, "tokens": int(tokens or 0)})
+    paid_daily: dict[str, int] = {}
+    free_daily: dict[str, int] = {}
+    paid_models: dict[str, int] = {}
+    free_models: dict[str, int] = {}
+    models_daily: dict[str, dict[str, int]] = {}
+    projects_daily: dict[str, dict[str, int]] = {}
+    messages_daily: dict[str, int] = {}
+    peak_daily: dict[str, tuple[int, int]] = {}
+    paid_hourly = [0] * 24
+    for day, model, hour, session_id, tokens, count in rows:
+        if not day or not model:
+            continue
+        tokens = int(tokens or 0)
+        name = str(model)
+        if name.endswith("-free"):
+            free_daily[day] = free_daily.get(day, 0) + tokens
+            free_models[name] = free_models.get(name, 0) + tokens
+            continue
+        paid_daily[day] = paid_daily.get(day, 0) + tokens
+        paid_models[name] = paid_models.get(name, 0) + tokens
+        bucket = models_daily.setdefault(day, {})
+        bucket[name] = bucket.get(name, 0) + tokens
+        label = _project_label(directories.get(session_id) or "")
+        project_bucket = projects_daily.setdefault(day, {})
+        project_bucket[label] = project_bucket.get(label, 0) + tokens
+        messages_daily[day] = messages_daily.get(day, 0) + int(count or 0)
+        if hour is not None and 0 <= int(hour) < 24:
+            paid_hourly[int(hour)] += tokens
+        if tokens > peak_daily.get(day, (0, 0))[1]:
+            peak_daily[day] = (int(hour or 0), tokens)
+
+    for day in sorted(paid_daily):
+        result["tokens"].append({"date": day, "tokens": paid_daily[day]})
 
     # Profil hebdomadaire : moyenne de tokens par jour de semaine sur 4 semaines.
-    day_map = {day: int(tokens or 0) for day, tokens in daily if day}
+    day_map = paid_daily
     today_date = datetime.now().date()
     start_date = today_date - timedelta(days=days - 1)
     weekday_totals = [0.0] * 7
@@ -610,6 +635,46 @@ def local_stats(days: int = 28, month_days: int = 30, chart_days: int = 14) -> d
     # La courbe du popup reste sur 14 jours pour rester lisible.
     result["tokens"] = result["tokens"][-chart_days:]
 
+    # Modèles gratuits : comptés à part, ils ne pèsent pas sur le quota.
+    free_total = sum(free_daily.values())
+    paid_total = sum(paid_daily.values())
+    result["free_tokens"] = free_total
+    result["paid_tokens"] = paid_total
+    total_all = free_total + paid_total
+    result["free_share"] = round(free_total / total_all, 3) if total_all else 0.0
+    result["free_models"] = [
+        {"name": name, "tokens": tokens}
+        for name, tokens in sorted(free_models.items(), key=lambda kv: kv[1], reverse=True)[:5]
+    ]
+
+    # Détail des derniers jours, utilisé par le résumé quotidien.
+    result["days"] = [
+        {
+            "date": entry["date"],
+            "tokens": entry["tokens"],
+            "free_tokens": free_daily.get(entry["date"], 0),
+            "messages": messages_daily.get(entry["date"], 0),
+            "peak_hour": peak_daily.get(entry["date"], (None, 0))[0],
+            "models": [
+                {"name": name, "tokens": tokens}
+                for name, tokens in sorted(
+                    models_daily.get(entry["date"], {}).items(),
+                    key=lambda kv: kv[1],
+                    reverse=True,
+                )[:3]
+            ],
+            "projects": [
+                {"name": name, "tokens": tokens}
+                for name, tokens in sorted(
+                    projects_daily.get(entry["date"], {}).items(),
+                    key=lambda kv: kv[1],
+                    reverse=True,
+                )[:3]
+            ],
+        }
+        for entry in result["tokens"]
+    ]
+
     today = datetime.now().strftime("%Y-%m-%d")
     if result["tokens"] and result["tokens"][-1]["date"] == today:
         result["today_tokens"] = result["tokens"][-1]["tokens"]
@@ -621,15 +686,15 @@ def local_stats(days: int = 28, month_days: int = 30, chart_days: int = 14) -> d
         if baseline > 0:
             result["habit_ratio"] = round(result["today_tokens"] / baseline, 2)
 
-    total_models = sum(int(t or 0) for _, t in models)
+    total_models = sum(paid_models.values())
     if total_models > 0:
         result["models"] = [
             {
                 "name": name,
-                "tokens": int(tokens or 0),
-                "share": round(int(tokens or 0) / total_models, 3),
+                "tokens": tokens,
+                "share": round(tokens / total_models, 3),
             }
-            for name, tokens in models
+            for name, tokens in sorted(paid_models.items(), key=lambda kv: kv[1], reverse=True)[:5]
         ]
 
     by_project: dict[str, int] = {}
@@ -643,9 +708,7 @@ def local_stats(days: int = 28, month_days: int = 30, chart_days: int = 14) -> d
             for name, tokens in sorted(by_project.items(), key=lambda kv: kv[1], reverse=True)[:5]
         ]
 
-    for hour, tokens in hourly:
-        if hour is not None and 0 <= int(hour) < 24:
-            result["hourly"][int(hour)] = int(tokens or 0)
+    result["hourly"] = paid_hourly
 
     return result
 
@@ -713,12 +776,67 @@ def add_today_budget(payload: dict, stats: dict, now: datetime) -> None:
     stats["today_catchup_per_day"] = round(overspend / catchup_days, 3)
     stats["today_budget_source"] = source
 
+    # Budget de demain, pour préparer la journée : même répartition, un jour
+    # plus tard, avec le facteur du jour de semaine concerné.
+    tomorrow = (now_local + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    tomorrow_units = weighted_units(tomorrow, reset, factors)
+    if tomorrow < reset and tomorrow_units > 0.1:
+        tomorrow_dow = (tomorrow.weekday() + 1) % 7
+        stats["tomorrow_date"] = tomorrow.strftime("%Y-%m-%d")
+        stats["tomorrow_dow"] = tomorrow_dow
+        stats["tomorrow_budget_percent"] = round(
+            remaining_percent / tomorrow_units * factors[tomorrow_dow], 2
+        )
+
     # La couleur du quota suit le budget du jour, pas une projection qui
     # extrapole les erreurs passées : respecter le budget du jour suffit.
     if window["percent"] >= 100:
         window["state"] = "exhausted"
     else:
         window["state"] = stats["today_budget_state"]
+
+
+# --------------------------------------------------------------------------
+# Synchronisation vers un serveur (résumé quotidien par mail)
+# --------------------------------------------------------------------------
+
+
+def push_target() -> tuple[str, str] | None:
+    """Cible du push : (hôte ssh, chemin distant), depuis ~/.config/opencode-meter/config.json."""
+    with contextlib.suppress(OSError, ValueError, AttributeError, TypeError):
+        data = json.loads(CONFIG_JSON.read_text())
+        push = data.get("push") or {}
+        host = str(push.get("host") or "").strip()
+        path = str(push.get("path") or "").strip()
+        if host and path:
+            return host, path
+    return None
+
+
+def push_usage(target: tuple[str, str]) -> bool:
+    """Copie usage.json sur le serveur. Au mieux : un échec ne casse jamais le relevé."""
+    host, path = target
+    remote_dir = str(Path(path).parent)
+    command = [
+        "ssh",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=5",
+        host,
+        f"mkdir -p {shlex.quote(remote_dir)} && cat > {shlex.quote(path)}",
+    ]
+    try:
+        result = subprocess.run(
+            command,
+            input=USAGE_JSON.read_bytes(),
+            capture_output=True,
+            timeout=20,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0
 
 
 # --------------------------------------------------------------------------
@@ -923,7 +1041,11 @@ def main() -> int:
     )
     parser.add_argument("--quiet", action="store_true", help="n'affiche rien en cas de succès")
     parser.add_argument(
-        "--setup-cookies", action="store_true",
+        "--no-push", action="store_true", help="ne synchronise pas usage.json vers le serveur"
+    )
+    parser.add_argument(
+        "--setup-cookies",
+        action="store_true",
         help="stocke interactivement les cookies de session Console (go/status)",
     )
     parser.add_argument("--timeout", type=float, default=15.0)
@@ -958,7 +1080,9 @@ def main() -> int:
             raw = fetch_usage(api_key, timeout=args.timeout)
             # Source vérifiée : go/status (coûts exacts) prime sur l'API usage.
             cookie, org = read_console_cookies()
-            go_status = fetch_go_status(cookie, org, timeout=args.timeout) if cookie and org else None
+            go_status = (
+                fetch_go_status(cookie, org, timeout=args.timeout) if cookie and org else None
+            )
             if go_status:
                 for name in WINDOWS:
                     if name in go_status and "percent" in go_status[name]:
@@ -993,6 +1117,10 @@ def main() -> int:
             print(f"notification: {type(exc).__name__}: {exc}", file=sys.stderr)
 
     USAGE_JSON.write_text(json.dumps(payload, ensure_ascii=False, indent=1))
+
+    target = None if args.no_push else push_target()
+    if target and not push_usage(target):
+        print("push: synchronisation du serveur indisponible", file=sys.stderr)
 
     if args.json:
         print(json.dumps(payload, ensure_ascii=False, indent=1))
