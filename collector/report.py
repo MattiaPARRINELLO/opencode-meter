@@ -10,8 +10,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
+import urllib.error
+import urllib.parse
+import urllib.request
 from datetime import date as Date
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
@@ -136,11 +140,123 @@ def pick_day(payload: dict, wanted: str | None = None) -> dict | None:
 
 
 # --------------------------------------------------------------------------
+# Journée de dev : lignes locales et activité GitHub
+# --------------------------------------------------------------------------
+
+GITHUB_API = "https://api.github.com"
+GITHUB_GRAPHQL = GITHUB_API + "/graphql"
+
+
+def load_dev(dev_path: Path, day_date: str) -> dict | None:
+    """Lignes commitées du jour, depuis dev.json produit par le collecteur."""
+    try:
+        data = json.loads(dev_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    entry = (data.get("days") or {}).get(day_date)
+    return entry if isinstance(entry, dict) else None
+
+
+def read_token(path: Path) -> str | None:
+    token = os.environ.get("GITHUB_TOKEN")
+    if token:
+        return token.strip()
+    try:
+        token = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return token or None
+
+
+def github_call(url: str, token: str, payload: dict | None = None) -> dict | None:
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "opencode-meter/1.0",
+    }
+    body = None
+    if payload is not None:
+        body = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(url, data=body, headers=headers)
+    try:
+        with urllib.request.urlopen(request, timeout=12) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+        return None
+
+
+def github_search_count(query: str, token: str) -> int | None:
+    url = f"{GITHUB_API}/search/issues?per_page=1&q={urllib.parse.quote(query)}"
+    payload = github_call(url, token)
+    total = (payload or {}).get("total_count")
+    return int(total) if isinstance(total, int) else None
+
+
+def github_stats(day_date: str, token: str, cache_path: Path) -> dict | None:
+    """Commits, PR et issues du jour, mis en cache pour éviter de repayer l'appel."""
+    try:
+        cached = json.loads(cache_path.read_text(encoding="utf-8"))
+        if isinstance(cached, dict) and cached.get("date") == day_date:
+            return cached
+    except (OSError, ValueError):
+        cached = None
+
+    start = datetime.fromisoformat(day_date + "T00:00:00").astimezone()
+    end = start + timedelta(days=1)
+    query = (
+        "query($from: DateTime!, $to: DateTime!){ viewer { contributionsCollection("
+        "from:$from, to:$to){ totalCommitContributions totalPullRequestContributions "
+        "totalIssueContributions totalPullRequestReviewContributions } } }"
+    )
+    payload = github_call(
+        GITHUB_GRAPHQL,
+        token,
+        {
+            "query": query,
+            "variables": {
+                "from": start.astimezone(timezone.utc).isoformat(),
+                "to": end.astimezone(timezone.utc).isoformat(),
+            },
+        },
+    )
+    if not payload or payload.get("errors"):
+        return None
+    try:
+        collection = payload["data"]["viewer"]["contributionsCollection"]
+    except (KeyError, TypeError):
+        return None
+    stats = {
+        "date": day_date,
+        "commits": int(collection.get("totalCommitContributions") or 0),
+        "prs_opened": int(collection.get("totalPullRequestContributions") or 0),
+        "issues_opened": int(collection.get("totalIssueContributions") or 0),
+        "reviews": int(collection.get("totalPullRequestReviewContributions") or 0),
+        "prs_merged": github_search_count(f"is:pr is:merged author:@me merged:{day_date}", token),
+        "issues_closed": github_search_count(
+            f"is:issue is:closed involves:@me closed:{day_date}", token
+        ),
+    }
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        cache_path.write_text(json.dumps(stats, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+    return stats
+
+
+# --------------------------------------------------------------------------
 # Contexte
 # --------------------------------------------------------------------------
 
 
-def build_context(payload: dict, day: dict) -> dict:
+def build_context(
+    payload: dict,
+    day: dict,
+    dev: dict | None = None,
+    github: dict | None = None,
+) -> dict:
     stats = payload.get("stats") or {}
     days = available_days(payload)
     windows = payload.get("windows") or {}
@@ -205,6 +321,10 @@ def build_context(payload: dict, day: dict) -> dict:
         "rank": rank,
         "rank_total": len(history),
         "days": history,
+        "sessions": int(day.get("sessions") or 0),
+        "top_sessions": day.get("top_sessions") or [],
+        "dev": dev,
+        "github": github,
         "weekday_profile": weekday,
         "monthly": monthly,
         "month_state": monthly.get("state", "ok"),
@@ -213,6 +333,38 @@ def build_context(payload: dict, day: dict) -> dict:
         "stall_hours": stall_hours,
         "generated_at": generated_local,
     }
+
+
+def dev_summary(ctx: dict) -> dict:
+    """Regroupe sessions, lignes locales et activité GitHub pour le rendu."""
+    dev = ctx.get("dev") or {}
+    gh = ctx.get("github") or {}
+    repos = [item.get("name") for item in dev.get("repos") or [] if item.get("name")]
+    return {
+        "sessions": ctx.get("sessions") or 0,
+        "top_sessions": ctx.get("top_sessions") or [],
+        "added": int(dev.get("added") or 0),
+        "removed": int(dev.get("removed") or 0),
+        "files": int(dev.get("files") or 0),
+        "repos": repos,
+        "commits": gh.get("commits"),
+        "prs_opened": gh.get("prs_opened"),
+        "prs_merged": gh.get("prs_merged"),
+        "issues_opened": gh.get("issues_opened"),
+        "issues_closed": gh.get("issues_closed"),
+        "reviews": gh.get("reviews"),
+    }
+
+
+def has_dev(summary: dict) -> bool:
+    return bool(
+        summary["sessions"]
+        or summary["added"]
+        or summary["removed"]
+        or summary["commits"]
+        or summary["prs_opened"]
+        or summary["issues_opened"]
+    )
 
 
 def insight_lines(ctx: dict) -> list[str]:
@@ -271,6 +423,31 @@ def render_text(ctx: dict) -> str:
     lines.append(
         f"Rang               : {ctx['rank']}e journée sur {ctx['rank_total']} (tokens facturés)"
     )
+
+    summary = dev_summary(ctx)
+    if has_dev(summary):
+        lines.append("")
+        if summary["sessions"]:
+            lines.append(f"Sessions           : {summary['sessions']}")
+        if summary["added"] or summary["removed"]:
+            lines.append(
+                f"Lignes commitées   : +{fmt_int(summary['added'])} / "
+                f"-{fmt_int(summary['removed'])} sur {fmt_int(summary['files'])} fichiers"
+            )
+        if summary["commits"] is not None:
+            merged = summary["prs_merged"]
+            closed = summary["issues_closed"]
+            lines.append(
+                f"GitHub             : {summary['commits']} commits · "
+                f"{summary['prs_opened'] or 0} PR ouvertes"
+                f" ({merged if merged is not None else '?'} mergées) · "
+                f"{summary['issues_opened'] or 0} issues ouvertes"
+                f" ({closed if closed is not None else '?'} fermées)"
+            )
+        if summary["repos"]:
+            lines.append(f"Dépôts             : {', '.join(summary['repos'][:3])}")
+        for session in summary["top_sessions"][:3]:
+            lines.append(f"  · {session['title']} ({fmt_m(session['tokens'])})")
 
     month = ctx["monthly"]
     if month:
@@ -397,6 +574,77 @@ def section(title: str, body: str, note: str = "") -> str:
         f'letter-spacing:.04em;text-transform:uppercase;margin-bottom:12px">'
         f"{title}{note_html}</div>{body}</div>"
     )
+
+
+def metric(label: str, value: str, note: str = "") -> str:
+    note_html = (
+        f'<div style="font-size:11px;color:{MUTED};margin-top:2px">{note}</div>' if note else ""
+    )
+    return (
+        f'<td width="33%" valign="top" style="padding:0 10px 12px 0">'
+        f'<div style="font-size:11px;letter-spacing:.06em;text-transform:uppercase;'
+        f'color:{MUTED};font-weight:600">{label}</div>'
+        f'<div style="font-size:19px;font-weight:700;color:{INK};margin-top:2px">'
+        f"{value}</div>{note_html}</td>"
+    )
+
+
+def dev_section(ctx: dict) -> str:
+    summary = dev_summary(ctx)
+    if not has_dev(summary):
+        return ""
+    unknown = "?"
+    cells = []
+    if summary["sessions"]:
+        cells.append(metric("Sessions", fmt_int(summary["sessions"])))
+    if summary["added"] or summary["removed"]:
+        cells.append(
+            metric(
+                "Lignes",
+                f"+{fmt_int(summary['added'])}",
+                f"-{fmt_int(summary['removed'])} supprimées",
+            )
+        )
+    if summary["commits"] is not None:
+        cells.append(metric("Commits", fmt_int(summary["commits"])))
+    if summary["prs_opened"] is not None:
+        merged = unknown if summary["prs_merged"] is None else summary["prs_merged"]
+        cells.append(metric("PR ouvertes", fmt_int(summary["prs_opened"]), f"{merged} mergées"))
+    if summary["issues_opened"] is not None:
+        closed = unknown if summary["issues_closed"] is None else summary["issues_closed"]
+        cells.append(
+            metric("Issues ouvertes", fmt_int(summary["issues_opened"]), f"{closed} fermées")
+        )
+    if summary["files"]:
+        cells.append(
+            metric("Fichiers", fmt_int(summary["files"]), f"{len(summary['repos'])} dépôts")
+        )
+    if len(cells) % 3:
+        cells.extend(['<td width="33%"></td>'] * (3 - len(cells) % 3))
+    rows = "".join(
+        "<tr>" + "".join(cells[index : index + 3]) + "</tr>" for index in range(0, len(cells), 3)
+    )
+    body = (
+        '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
+        f'style="border-collapse:collapse">{rows}</table>'
+    )
+    if summary["repos"]:
+        body += (
+            f'<div style="font-size:12px;color:{MUTED};margin-top:2px">'
+            f"Dépôts : {', '.join(summary['repos'][:4])}</div>"
+        )
+    if summary["top_sessions"]:
+        items = "".join(
+            f'<li style="margin:2px 0;font-size:12px;color:{INK}">{session["title"]}'
+            f' <span style="color:{MUTED}">· {fmt_m(session["tokens"])}</span></li>'
+            for session in summary["top_sessions"][:3]
+        )
+        body += (
+            f'<div style="font-size:11px;letter-spacing:.06em;text-transform:uppercase;'
+            f'color:{MUTED};font-weight:600;margin-top:10px">Sessions du jour</div>'
+            f'<ul style="margin:4px 0 0;padding-left:18px">{items}</ul>'
+        )
+    return section("Ta journée de dev", body, "GitHub + commits locaux, hors lockfiles")
 
 
 def render_html(ctx: dict) -> str:
@@ -552,6 +800,7 @@ color:{INK};-webkit-font-smoothing:antialiased">
     <tr>{"".join(cards)}</tr></table>
 
   {section("Ton mois", "".join(month_rows), "quota OpenCode Go")}
+  {dev_section(ctx)}
   {section("14 derniers jours", row_chart(ctx["days"], ctx["date"]), "tokens facturés")}
   <table role="presentation" width="100%" cellpadding="0" cellspacing="0"
          style="border-collapse:collapse;margin-top:14px">
@@ -642,6 +891,12 @@ def main() -> int:
     parser.add_argument("--out", help="écrit le HTML dans ce fichier")
     parser.add_argument("--text", action="store_true", help="affiche la version texte")
     parser.add_argument("--html", action="store_true", help="affiche le HTML sur stdout")
+    parser.add_argument(
+        "--github-token-file",
+        default="~/opencode-meter/github_token",
+        help="fichier contenant un token GitHub en lecture (ou GITHUB_TOKEN)",
+    )
+    parser.add_argument("--no-github", action="store_true", help="ignore les stats GitHub")
     args = parser.parse_args()
 
     path = Path(args.usage).expanduser() if args.usage else default_usage_path()
@@ -654,7 +909,15 @@ def main() -> int:
         print("aucune journée à résumer dans usage.json", file=sys.stderr)
         return 2
 
-    ctx = build_context(payload, day)
+    dev = load_dev(path.with_name("dev.json"), str(day.get("date")))
+    github = None
+    if not args.no_github:
+        token = read_token(Path(args.github_token_file).expanduser())
+        if token:
+            cache = path.parent / "github-cache" / f"{day['date']}.json"
+            github = github_stats(str(day["date"]), token, cache)
+
+    ctx = build_context(payload, day, dev=dev, github=github)
     if args.out:
         Path(args.out).expanduser().write_text(render_html(ctx), encoding="utf-8")
     if args.html:

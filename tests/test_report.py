@@ -1,5 +1,6 @@
 """Tests du résumé quotidien : sélection du jour, rendu texte et HTML."""
 
+import json
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -129,6 +130,54 @@ def test_build_message_is_multipart():
     assert message["To"] == "contactperso.mp@gmail.com"
     assert message.is_multipart()
     assert message.get_content_type() == "multipart/alternative"
+
+
+def test_dev_summary_and_section():
+    payload = make_payload()
+    day = report.pick_day(payload)
+    dev = {
+        "added": 1234,
+        "removed": 56,
+        "files": 12,
+        "repos": [{"name": "autologin", "added": 1000, "removed": 40, "files": 10}],
+    }
+    github = {
+        "commits": 7,
+        "prs_opened": 3,
+        "prs_merged": 2,
+        "issues_opened": 4,
+        "issues_closed": 5,
+        "reviews": 1,
+    }
+    day = dict(
+        day, sessions=6, top_sessions=[{"title": "Migrer module emails", "tokens": 1_000_000}]
+    )
+    ctx = report.build_context(payload, day, dev=dev, github=github)
+    summary = report.dev_summary(ctx)
+    assert summary["sessions"] == 6
+    assert summary["added"] == 1234
+    assert summary["prs_merged"] == 2
+    assert report.has_dev(summary)
+    text = report.render_text(ctx)
+    assert "Sessions" in text
+    assert "13 mergées" not in text
+    html = report.render_html(ctx)
+    assert "Ta journée de dev" in html
+    assert html.count("<table") == html.count("</table>")
+
+
+def test_dev_summary_empty_when_no_data():
+    summary = report.dev_summary({})
+    assert report.has_dev(summary) is False
+    assert report.dev_section({"dev": None, "github": None}) == ""
+
+
+def test_github_stats_uses_cache(tmp_path, monkeypatch):
+    cached = {"date": "2026-11-27", "commits": 3, "prs_opened": 1}
+    cache_file = tmp_path / "2026-11-27.json"
+    cache_file.write_text(json.dumps(cached), encoding="utf-8")
+    monkeypatch.setattr(report, "github_call", lambda *a, **k: None)
+    assert report.github_stats("2026-11-27", "token", cache_file) == cached
 
 
 @pytest.mark.parametrize(
