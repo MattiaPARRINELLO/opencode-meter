@@ -14,12 +14,19 @@ say() { printf '\033[1m==>\033[0m %s\n' "$*"; }
 say "Collecteur → $APP_DIR"
 mkdir -p "$APP_DIR" "$HOME/.local/bin" "$CACHE_DIR"
 install -m 0755 "$SRC/collector/collect.py" "$APP_DIR/collect.py"
+install -m 0755 "$SRC/collector/report.py" "$APP_DIR/report.py"
 
 cat > "$BIN" <<EOF
 #!/bin/sh
 exec /usr/bin/python3 "$APP_DIR/collect.py" "\$@"
 EOF
 chmod 0755 "$BIN"
+
+cat > "$HOME/.local/bin/opencode-meter-report" <<EOF
+#!/bin/sh
+exec /usr/bin/python3 "$APP_DIR/report.py" "\$@"
+EOF
+chmod 0755 "$HOME/.local/bin/opencode-meter-report"
 
 say "Unités systemd --user"
 mkdir -p "$UNIT_DIR"
@@ -49,6 +56,13 @@ fi
 say "Terminé."
 printf 'CLI     : %s\n' "$BIN"
 printf 'Données : %s/usage.json\n' "$CACHE_DIR"
+printf 'Résumé  : %s/opencode-meter-report --text\n' "$HOME/.local/bin"
+printf '\nPour recevoir le résumé quotidien par mail, ajoute la cible du push :\n'
+cat <<'EOF'
+  mkdir -p ~/.config/opencode-meter
+  echo '{"push":{"host":"mon-serveur","path":"opencode-meter/usage.json"}}' \
+    > ~/.config/opencode-meter/config.json
+EOF
 printf '\nPour calibrer avec les coûts exacts (optionnel) :\n'
 printf '  %s --setup-cookies\n' "$BIN"
 printf 'Widget  : ajoute « OpenCode Meter » à ton panneau (clic droit sur le panneau → Ajouter des widgets).\n'
