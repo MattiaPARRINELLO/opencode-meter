@@ -145,7 +145,6 @@ def build_context(payload: dict, day: dict) -> dict:
     days = available_days(payload)
     windows = payload.get("windows") or {}
     monthly = windows.get("monthly") or {}
-    weekly = windows.get("weekly") or {}
     series = {
         entry.get("date"): float(entry.get("percent") or 0.0)
         for entry in payload.get("monthly_series") or []
@@ -208,14 +207,11 @@ def build_context(payload: dict, day: dict) -> dict:
         "days": history,
         "weekday_profile": weekday,
         "monthly": monthly,
-        "weekly": weekly,
         "month_state": monthly.get("state", "ok"),
         "stats": stats,
         "fresh": fresh,
         "stall_hours": stall_hours,
         "generated_at": generated_local,
-        "month_free_share": float(stats.get("free_share") or 0.0),
-        "month_free_tokens": int(stats.get("free_tokens") or 0),
     }
 
 
