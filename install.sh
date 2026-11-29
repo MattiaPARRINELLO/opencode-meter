@@ -63,6 +63,8 @@ cat <<'EOF'
   echo '{"push":{"host":"mon-serveur","path":"opencode-meter/usage.json"}}' \
     > ~/.config/opencode-meter/config.json
 EOF
+printf 'Puis, sur le serveur, un token GitHub en lecture dans\n'
+printf '  ~/opencode-meter/github_token (mode 0600) pour les stats PR/issues.\n'
 printf '\nPour calibrer avec les coûts exacts (optionnel) :\n'
 printf '  %s --setup-cookies\n' "$BIN"
 printf 'Widget  : ajoute « OpenCode Meter » à ton panneau (clic droit sur le panneau → Ajouter des widgets).\n'

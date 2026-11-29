@@ -37,8 +37,10 @@ et par projet, profil hebdomadaire.
   jour est dépassé (ou le quota épuisé).
 - **Résumé quotidien** : à 0 h 15, un mail récapitule la journée écoulée (tokens,
   comparaison à tes habitudes, part des modèles gratuits, modèles et projets du
-  jour, budget de demain). Il est produit par un serveur à partir du `usage.json`
-  poussé par le PC, donc il arrive même si le PC est éteint.
+  jour, budget de demain). Il ajoute une **journée de dev** : sessions, lignes
+  commitées, commits, PR ouvertes et mergées, issues ouvertes et fermées. Il est
+  produit par un serveur à partir du `usage.json` et du `dev.json` poussés par le
+  PC, donc il arrive même si le PC est éteint.
 - **CLI** : `opencode-meter` affiche les mêmes données dans le terminal.
 
 ## Prérequis
@@ -149,6 +151,29 @@ python3 collector/report.py --text            # version texte
 python3 collector/report.py --out apercu.html # version HTML
 python3 collector/report.py --date 2026-11-28 # un jour précis
 ```
+
+### Journée de dev
+
+Le bloc « Ta journée de dev » mélange trois sources :
+
+| Donnée | Source | Où |
+|---|---|---|
+| sessions, messages, titres | `opencode.db` | PC |
+| lignes +/- et fichiers | `git log --numstat` sur les dépôts de `dev.roots` | PC |
+| commits, PR, issues | API GitHub | serveur (token) |
+
+Les lignes ignorent lockfiles, bundles, `vendor/`, `dist/` et autres fichiers
+générés, sinon un seul commit de dépendances fausse tout le total. Les dépôts
+scannés sont configurables :
+
+```json
+{"dev": {"roots": ["~/Documents/dev"], "exclude": ["forks", "archives"]}}
+```
+
+Les stats GitHub sont mises en cache par jour dans `github-cache/` et se
+désactivent avec `--no-github`. Le token (fine-grained, lecture seule sur
+Metadata, Issues et Pull requests) est lu dans `~/opencode-meter/github_token`
+ou `GITHUB_TOKEN`. Sans token, le mail garde les sessions et les lignes.
 
 Le script n'utilise que la bibliothèque standard et reste compatible Python 3.9
 (celle de la plupart des serveurs). Si `usage.json` est plus ancien que la fin de
