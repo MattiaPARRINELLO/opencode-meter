@@ -35,6 +35,12 @@ et par projet, profil hebdomadaire.
   écart week-end.
 - **Notifications** : une alerte KDE par jour maximum, uniquement si le budget du
   jour est dépassé (ou le quota épuisé).
+- **Résumé quotidien** : à 0 h 15, un mail récapitule la journée écoulée (tokens,
+  comparaison à tes habitudes, part des modèles gratuits, modèles et projets du
+  jour, budget de demain). Il ajoute une **journée de dev** : fils T3 et runs,
+  lignes commitées, commits, PR ouvertes et mergées, issues ouvertes et fermées. Il est
+  produit par un serveur à partir du `usage.json` et du `dev.json` poussés par le
+  PC, donc il arrive même si le PC est éteint.
 - **CLI** : `opencode-meter` affiche les mêmes données dans le terminal.
 
 ## Prérequis
@@ -112,7 +118,67 @@ aux meters officiels.
 
 Les modèles suffixés `-free` (beam-free, hungerg-free, …) ne coûtent rien et ne
 comptent pas dans le quota OpenCode Go. Le collecteur les exclut de tous les
-calculs de consommation (tokens, modèles, projets, budget du jour).
+calculs de consommation (tokens, modèles, projets, budget du jour) et calcule à
+part leur part dans tes tokens.
+
+## Résumé quotidien par mail
+
+`collector/report.py` lit `usage.json` et rend un récapitulatif de la veille en
+texte et en HTML : tokens facturés, comparaison à ta moyenne 7 jours et à ton jour
+de semaine type, part des modèles gratuits, quota du mois, modèles et projets du
+jour, heures de pointe, budget d'aujourd'hui et de demain.
+
+Pour l'envoyer depuis un serveur (donc même PC éteint) :
+
+1. autoriser le PC à pousser `usage.json` en SSH sans mot de passe vers le serveur ;
+2. créer `~/.config/opencode-meter/config.json` :
+
+```json
+{"push": {"host": "mon-serveur", "path": "opencode-meter/usage.json"}}
+```
+
+3. déposer `report.py` sur le serveur et planifier l'envoi :
+
+```bash
+python3 report.py --send --to moi@example.com --from moi@example.com
+# crontab : 15 0 * * * /usr/bin/python3 ~/opencode-meter/report.py --send
+```
+
+Aperçu local sans envoyer :
+
+```bash
+python3 collector/report.py --text            # version texte
+python3 collector/report.py --out apercu.html # version HTML
+python3 collector/report.py --date 2026-11-28 # un jour précis
+```
+
+### Journée de dev
+
+Le bloc « Ta journée de dev » mélange trois sources :
+
+| Donnée | Source | Où |
+|---|---|---|
+| fils T3, runs, projets, titres | `~/.t3/userdata/statev2.sqlite` | PC |
+| commits, lignes +/- et fichiers | `git log --all --numstat` sur les dépôts de `dev.roots` | PC |
+| PR, issues, reviews | API GitHub | serveur (token) |
+
+Les lignes ignorent lockfiles, bundles, `vendor/`, `dist/` et autres fichiers
+générés, sinon un seul commit de dépendances fausse tout le total. Les dépôts
+scannés sont configurables :
+
+```json
+{"dev": {"roots": ["~/Documents/dev"], "exclude": ["forks", "archives"]}}
+```
+
+Les stats GitHub sont mises en cache par jour dans `github-cache/` et se
+désactivent avec `--no-github`. Le token (fine-grained, lecture seule sur
+Metadata, Issues et Pull requests) est lu dans `~/opencode-meter/github_token`
+ou `GITHUB_TOKEN`. Sans token, le mail garde les sessions et les lignes.
+
+Le script n'utilise que la bibliothèque standard et reste compatible Python 3.9
+(celle de la plupart des serveurs). Si `usage.json` est plus ancien que la fin de
+la journée (PC éteint avant minuit), le mail le signale et affiche les données
+partielles.
 
 ## Comment le calcul fonctionne
 

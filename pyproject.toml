@@ -16,6 +16,11 @@ src = ["collector", "tests"]
 select = ["E", "F", "I", "UP", "B", "BLE", "TRY", "RUF", "FURB", "SIM"]
 ignore = ["E501", "TRY003", "RUF001"]
 
+[tool.ruff.lint.per-file-ignores]
+# Déployé tel quel sur un serveur en Python 3.9 : pas de datetime.UTC ni de
+# syntaxe récente imposée par la cible py311.
+"collector/report.py" = ["UP"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]

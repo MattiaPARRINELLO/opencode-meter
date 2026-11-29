@@ -17,6 +17,7 @@ import calendar
 import contextlib
 import json
 import os
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -34,9 +35,39 @@ HOME = Path.home()
 CACHE_DIR = HOME / ".cache/opencode-meter"
 STATE_DB = CACHE_DIR / "history.sqlite"
 USAGE_JSON = CACHE_DIR / "usage.json"
+DEV_JSON = CACHE_DIR / "dev.json"
 CONSOLE_COOKIES = CACHE_DIR / "console_cookies.json"
+CONFIG_JSON = HOME / ".config/opencode-meter/config.json"
 OPENCODE_ACCOUNT = HOME / ".local/share/opencode/account.json"
 OPENCODE_DB = HOME / ".local/share/opencode/opencode.db"
+T3_DB = HOME / ".t3/userdata/statev2.sqlite"
+
+# Comptage des lignes : les lockfiles, bundles et fichiers générés faussent
+# complètement le total (un commit de dépendances vendoriées pèse des centaines
+# de milliers de lignes). On ne garde que du code écrit à la main.
+NOISE_SUFFIXES = (
+    ".lock",
+    ".min.js",
+    ".min.css",
+    ".map",
+    ".snap",
+    ".svg",
+    ".snapshots",
+)
+NOISE_PARTS = {
+    "node_modules",
+    "vendor",
+    "dist",
+    "build",
+    ".venv",
+    "venv",
+    "target",
+    "Pods",
+    "__snapshots__",
+    "coverage",
+    "third_party",
+}
+DEV_MAX_DEPTH = 3
 
 # Budget du jour : 100 % = pile dans les temps. Tant qu'il est respecté, le
 # quota tient jusqu'au reset : seul un dépassement du budget du jour alerte.
@@ -492,10 +523,63 @@ def _project_label(directory: str) -> str:
     return Path(directory).name or directory
 
 
+def t3_threads_daily(since_day: str) -> dict[str, dict]:
+    """Fils et runs par jour depuis la base de T3 Code (statev2.sqlite).
+
+    Les « sessions » visibles dans T3 sont des fils (threads) ; un fil contient
+    plusieurs runs. C'est cette base qui fait référence, pas les sessions
+    internes du provider opencode.
+    """
+    stats: dict[str, dict] = {}
+    if not T3_DB.exists():
+        return stats
+    try:
+        con = sqlite3.connect(f"file:{T3_DB}?mode=ro", uri=True, timeout=3)
+        try:
+            for day, runs, threads in con.execute(
+                """SELECT date(requested_at,'localtime') AS d, COUNT(*),
+                          COUNT(DISTINCT thread_id)
+                   FROM orchestration_v2_projection_runs
+                   WHERE requested_at >= ? GROUP BY d""",
+                (since_day,),
+            ):
+                if day:
+                    stats[day] = {
+                        "runs": int(runs or 0),
+                        "threads": int(threads or 0),
+                        "top_threads": [],
+                    }
+            rows = con.execute(
+                """SELECT date(r.requested_at,'localtime') AS d,
+                          COALESCE(t.title, '(sans titre)') AS title,
+                          COALESCE(p.title, '') AS project,
+                          COUNT(*) AS runs
+                   FROM orchestration_v2_projection_runs r
+                   JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id
+                   LEFT JOIN projection_projects p ON p.project_id = t.project_id
+                   WHERE r.requested_at >= ?
+                   GROUP BY d, r.thread_id
+                   ORDER BY runs DESC""",
+                (since_day,),
+            ).fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return stats
+    for day, title, project, runs in rows:
+        entry = stats.setdefault(day, {"runs": 0, "threads": 0, "top_threads": []})
+        if len(entry["top_threads"]) < 3:
+            entry["top_threads"].append(
+                {"title": title, "project": project, "runs": int(runs or 0)}
+            )
+    return stats
+
+
 def local_stats(days: int = 28, month_days: int = 30, chart_days: int = 14) -> dict:
     """Tokens par jour, modèles, projets et heures de consommation."""
     result = {
         "tokens": [],
+        "days": [],
         "weekday": [],
         "weekend_ratio": None,
         "active_days_per_week": None,
@@ -505,13 +589,16 @@ def local_stats(days: int = 28, month_days: int = 30, chart_days: int = 14) -> d
         "habit_ratio": None,
         "models": [],
         "projects": [],
+        "free_models": [],
+        "free_tokens": 0,
+        "paid_tokens": 0,
+        "free_share": 0.0,
         "hourly": [0] * 24,
     }
     if not OPENCODE_DB.exists():
         return result
 
     now = datetime.now(UTC)
-    since_ms = int((now - timedelta(days=days)).timestamp() * 1000)
     month_ms = int((now - timedelta(days=month_days)).timestamp() * 1000)
     tokens_expr = (
         "COALESCE(json_extract(data,'$.tokens.input'),0)"
@@ -522,37 +609,26 @@ def local_stats(days: int = 28, month_days: int = 30, chart_days: int = 14) -> d
     try:
         con = sqlite3.connect(f"file:{OPENCODE_DB}?mode=ro", uri=True, timeout=3)
         try:
-            daily = con.execute(
+            # Un seul balayage des messages, découpé par jour, modèle et heure :
+            # les agrégats (jour, modèle, projet, heure de pointe, gratuits)
+            # sont ensuite calculés en Python.
+            rows = con.execute(
                 f"""SELECT date(time_created/1000,'unixepoch','localtime') AS d,
-                           SUM({tokens_expr})
+                           json_extract(data,'$.model.id') AS m,
+                           CAST(strftime('%H', time_created/1000,'unixepoch','localtime') AS INTEGER) AS h,
+                           session_id,
+                           SUM({tokens_expr}) AS t,
+                           COUNT(*) AS n
                     FROM session_message
                     WHERE type='assistant' AND time_created >= ?
                       AND json_extract(data,'$.model.providerID') = 'opencode-go'
-                      AND json_extract(data,'$.model.id') NOT LIKE '%-free'
-                    GROUP BY d ORDER BY d""",
-                (since_ms,),
-            ).fetchall()
-            models = con.execute(
-                f"""SELECT json_extract(data,'$.model.id') AS m,
-                           SUM({tokens_expr}) AS t
-                    FROM session_message
-                    WHERE type='assistant' AND time_created >= ?
                       AND json_extract(data,'$.model.id') IS NOT NULL
-                      AND json_extract(data,'$.model.providerID') = 'opencode-go'
-                      AND json_extract(data,'$.model.id') NOT LIKE '%-free'
-                    GROUP BY m ORDER BY t DESC LIMIT 5""",
+                    GROUP BY d, m, h, session_id""",
                 (month_ms,),
             ).fetchall()
-            hourly = con.execute(
-                f"""SELECT CAST(strftime('%H', time_created/1000,'unixepoch','localtime') AS INTEGER) AS h,
-                           SUM({tokens_expr})
-                    FROM session_message
-                    WHERE type='assistant' AND time_created >= ?
-                      AND json_extract(data,'$.model.providerID') = 'opencode-go'
-                      AND json_extract(data,'$.model.id') NOT LIKE '%-free'
-                    GROUP BY h""",
-                (month_ms,),
-            ).fetchall()
+            directories = {
+                row[0]: row[1] for row in con.execute("SELECT id, directory FROM session_v2")
+            }
             projects = con.execute(
                 """SELECT directory,
                           SUM(tokens_input + tokens_output + tokens_reasoning) AS t
@@ -568,12 +644,42 @@ def local_stats(days: int = 28, month_days: int = 30, chart_days: int = 14) -> d
     except sqlite3.Error:
         return result
 
-    for day, tokens in daily:
-        if day:
-            result["tokens"].append({"date": day, "tokens": int(tokens or 0)})
+    paid_daily: dict[str, int] = {}
+    free_daily: dict[str, int] = {}
+    paid_models: dict[str, int] = {}
+    free_models: dict[str, int] = {}
+    models_daily: dict[str, dict[str, int]] = {}
+    projects_daily: dict[str, dict[str, int]] = {}
+    messages_daily: dict[str, int] = {}
+    peak_daily: dict[str, tuple[int, int]] = {}
+    paid_hourly = [0] * 24
+    for day, model, hour, session_id, tokens, count in rows:
+        if not day or not model:
+            continue
+        tokens = int(tokens or 0)
+        name = str(model)
+        if name.endswith("-free"):
+            free_daily[day] = free_daily.get(day, 0) + tokens
+            free_models[name] = free_models.get(name, 0) + tokens
+            continue
+        paid_daily[day] = paid_daily.get(day, 0) + tokens
+        paid_models[name] = paid_models.get(name, 0) + tokens
+        bucket = models_daily.setdefault(day, {})
+        bucket[name] = bucket.get(name, 0) + tokens
+        label = _project_label(directories.get(session_id) or "")
+        project_bucket = projects_daily.setdefault(day, {})
+        project_bucket[label] = project_bucket.get(label, 0) + tokens
+        messages_daily[day] = messages_daily.get(day, 0) + int(count or 0)
+        if hour is not None and 0 <= int(hour) < 24:
+            paid_hourly[int(hour)] += tokens
+        if tokens > peak_daily.get(day, (0, 0))[1]:
+            peak_daily[day] = (int(hour or 0), tokens)
+
+    for day in sorted(paid_daily):
+        result["tokens"].append({"date": day, "tokens": paid_daily[day]})
 
     # Profil hebdomadaire : moyenne de tokens par jour de semaine sur 4 semaines.
-    day_map = {day: int(tokens or 0) for day, tokens in daily if day}
+    day_map = paid_daily
     today_date = datetime.now().date()
     start_date = today_date - timedelta(days=days - 1)
     weekday_totals = [0.0] * 7
@@ -610,6 +716,54 @@ def local_stats(days: int = 28, month_days: int = 30, chart_days: int = 14) -> d
     # La courbe du popup reste sur 14 jours pour rester lisible.
     result["tokens"] = result["tokens"][-chart_days:]
 
+    # Modèles gratuits : comptés à part, ils ne pèsent pas sur le quota.
+    free_total = sum(free_daily.values())
+    paid_total = sum(paid_daily.values())
+    result["free_tokens"] = free_total
+    result["paid_tokens"] = paid_total
+    total_all = free_total + paid_total
+    result["free_share"] = round(free_total / total_all, 3) if total_all else 0.0
+    result["free_models"] = [
+        {"name": name, "tokens": tokens}
+        for name, tokens in sorted(free_models.items(), key=lambda kv: kv[1], reverse=True)[:5]
+    ]
+
+    # Détail des derniers jours, utilisé par le résumé quotidien.
+    result["days"] = [
+        {
+            "date": entry["date"],
+            "tokens": entry["tokens"],
+            "free_tokens": free_daily.get(entry["date"], 0),
+            "messages": messages_daily.get(entry["date"], 0),
+            "peak_hour": peak_daily.get(entry["date"], (None, 0))[0],
+            "models": [
+                {"name": name, "tokens": tokens}
+                for name, tokens in sorted(
+                    models_daily.get(entry["date"], {}).items(),
+                    key=lambda kv: kv[1],
+                    reverse=True,
+                )[:3]
+            ],
+            "projects": [
+                {"name": name, "tokens": tokens}
+                for name, tokens in sorted(
+                    projects_daily.get(entry["date"], {}).items(),
+                    key=lambda kv: kv[1],
+                    reverse=True,
+                )[:3]
+            ],
+        }
+        for entry in result["tokens"]
+    ]
+
+    # Fils et runs T3 : la référence pour l'activité de dev.
+    t3 = t3_threads_daily(result["days"][0]["date"]) if result["days"] else {}
+    for entry in result["days"]:
+        extra = t3.get(entry["date"]) or {}
+        entry["threads"] = extra.get("threads", 0)
+        entry["runs"] = extra.get("runs", 0)
+        entry["top_threads"] = extra.get("top_threads", [])
+
     today = datetime.now().strftime("%Y-%m-%d")
     if result["tokens"] and result["tokens"][-1]["date"] == today:
         result["today_tokens"] = result["tokens"][-1]["tokens"]
@@ -621,15 +775,15 @@ def local_stats(days: int = 28, month_days: int = 30, chart_days: int = 14) -> d
         if baseline > 0:
             result["habit_ratio"] = round(result["today_tokens"] / baseline, 2)
 
-    total_models = sum(int(t or 0) for _, t in models)
+    total_models = sum(paid_models.values())
     if total_models > 0:
         result["models"] = [
             {
                 "name": name,
-                "tokens": int(tokens or 0),
-                "share": round(int(tokens or 0) / total_models, 3),
+                "tokens": tokens,
+                "share": round(tokens / total_models, 3),
             }
-            for name, tokens in models
+            for name, tokens in sorted(paid_models.items(), key=lambda kv: kv[1], reverse=True)[:5]
         ]
 
     by_project: dict[str, int] = {}
@@ -643,9 +797,7 @@ def local_stats(days: int = 28, month_days: int = 30, chart_days: int = 14) -> d
             for name, tokens in sorted(by_project.items(), key=lambda kv: kv[1], reverse=True)[:5]
         ]
 
-    for hour, tokens in hourly:
-        if hour is not None and 0 <= int(hour) < 24:
-            result["hourly"][int(hour)] = int(tokens or 0)
+    result["hourly"] = paid_hourly
 
     return result
 
@@ -713,12 +865,210 @@ def add_today_budget(payload: dict, stats: dict, now: datetime) -> None:
     stats["today_catchup_per_day"] = round(overspend / catchup_days, 3)
     stats["today_budget_source"] = source
 
+    # Budget de demain, pour préparer la journée : même répartition, un jour
+    # plus tard, avec le facteur du jour de semaine concerné.
+    tomorrow = (now_local + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    tomorrow_units = weighted_units(tomorrow, reset, factors)
+    if tomorrow < reset and tomorrow_units > 0.1:
+        tomorrow_dow = (tomorrow.weekday() + 1) % 7
+        stats["tomorrow_date"] = tomorrow.strftime("%Y-%m-%d")
+        stats["tomorrow_dow"] = tomorrow_dow
+        stats["tomorrow_budget_percent"] = round(
+            remaining_percent / tomorrow_units * factors[tomorrow_dow], 2
+        )
+
     # La couleur du quota suit le budget du jour, pas une projection qui
     # extrapole les erreurs passées : respecter le budget du jour suffit.
     if window["percent"] >= 100:
         window["state"] = "exhausted"
     else:
         window["state"] = stats["today_budget_state"]
+
+
+# --------------------------------------------------------------------------
+# Statistiques de dev (lignes commitées, sessions)
+# --------------------------------------------------------------------------
+
+
+def dev_config() -> dict:
+    with contextlib.suppress(OSError, ValueError, AttributeError, TypeError):
+        data = json.loads(CONFIG_JSON.read_text())
+        dev = data.get("dev")
+        if isinstance(dev, dict):
+            return dev
+    return {}
+
+
+def find_repos() -> list[Path]:
+    """Dépôts Git sous les racines configurées, sans les dossiers ignorés."""
+    config = dev_config()
+    roots = [Path(p).expanduser() for p in (config.get("roots") or ["~/Documents/dev"])]
+    skip = set(config.get("exclude") or ["forks", "archives"])
+    repos = []
+    for root in roots:
+        if not root.is_dir():
+            continue
+        stack = [(root, 0)]
+        while stack:
+            path, depth = stack.pop()
+            if (path / ".git").exists():
+                repos.append(path)
+                continue
+            if depth >= DEV_MAX_DEPTH:
+                continue
+            with contextlib.suppress(OSError):
+                for child in path.iterdir():
+                    if not child.is_dir() or child.name.startswith("."):
+                        continue
+                    if child.name in skip:
+                        continue
+                    stack.append((child, depth + 1))
+    return sorted(repos)
+
+
+def is_noise_path(path: str) -> bool:
+    lowered = path.lower()
+    if lowered.endswith(NOISE_SUFFIXES):
+        return True
+    return any(part in NOISE_PARTS for part in Path(lowered).parts)
+
+
+def git_day_lines(repo: Path, day_start: datetime, day_end: datetime) -> dict:
+    """Commits et lignes du jour dans un dépôt, toutes branches locales."""
+    command = [
+        "git",
+        "-C",
+        str(repo),
+        "log",
+        "--all",
+        "--since",
+        day_start.isoformat(),
+        "--until",
+        day_end.isoformat(),
+        "--pretty=tformat:%x01",
+        "--numstat",
+    ]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=30, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return {"added": 0, "removed": 0, "files": 0, "commits": 0}
+    if result.returncode != 0:
+        return {"added": 0, "removed": 0, "files": 0, "commits": 0}
+    added = removed = files = 0
+    for line in result.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) != 3:
+            continue
+        raw_added, raw_removed, path = parts
+        if not raw_added.isdigit() or not raw_removed.isdigit():
+            continue
+        if is_noise_path(path):
+            continue
+        added += int(raw_added)
+        removed += int(raw_removed)
+        files += 1
+    return {
+        "added": added,
+        "removed": removed,
+        "files": files,
+        "commits": result.stdout.count("\x01"),
+    }
+
+
+def scan_dev_day(day) -> dict:
+    start = datetime(day.year, day.month, day.day).astimezone()
+    end = start + timedelta(days=1)
+    total = {"added": 0, "removed": 0, "files": 0, "commits": 0, "repos": []}
+    for repo in find_repos():
+        stats = git_day_lines(repo, start, end)
+        if not stats["added"] and not stats["removed"] and not stats["commits"]:
+            continue
+        total["added"] += stats["added"]
+        total["removed"] += stats["removed"]
+        total["files"] += stats["files"]
+        total["commits"] += stats["commits"]
+        total["repos"].append({"name": _project_label(str(repo)), **stats})
+    total["repos"].sort(key=lambda item: item["added"] + item["removed"], reverse=True)
+    total["repos"] = total["repos"][:5]
+    return total
+
+
+def update_dev_days(lookback: int = 3) -> dict:
+    """Complète dev.json pour les derniers jours, une seule fois par jour.
+
+    Tourne à chaque relevé mais ne rescanne pas un jour déjà connu : au pire
+    trois jours sont calculés au premier lancement, puis un seul par nuit.
+    """
+    data: dict = {"generated_at": None, "days": {}}
+    with contextlib.suppress(OSError, ValueError, AttributeError):
+        loaded = json.loads(DEV_JSON.read_text())
+        if isinstance(loaded.get("days"), dict):
+            data = loaded
+    today = datetime.now().astimezone().date()
+    changed = False
+    for offset in range(1, lookback + 1):
+        day = today - timedelta(days=offset)
+        key = day.isoformat()
+        if key in data["days"]:
+            continue
+        data["days"][key] = scan_dev_day(day)
+        changed = True
+    if changed:
+        data["generated_at"] = datetime.now(UTC).isoformat()
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        DEV_JSON.write_text(json.dumps(data, ensure_ascii=False, indent=1))
+    return data
+
+
+# --------------------------------------------------------------------------
+# Synchronisation vers un serveur (résumé quotidien par mail)
+# --------------------------------------------------------------------------
+
+
+def push_target() -> tuple[str, str] | None:
+    """Cible du push : (hôte ssh, chemin distant), depuis ~/.config/opencode-meter/config.json."""
+    with contextlib.suppress(OSError, ValueError, AttributeError, TypeError):
+        data = json.loads(CONFIG_JSON.read_text())
+        push = data.get("push") or {}
+        host = str(push.get("host") or "").strip()
+        path = str(push.get("path") or "").strip()
+        if host and path:
+            return host, path
+    return None
+
+
+def push_usage(target: tuple[str, str]) -> bool:
+    """Copie usage.json et dev.json sur le serveur. Au mieux, sans jamais échouer."""
+    host, path = target
+    ok = push_file(host, path, USAGE_JSON.read_bytes())
+    if DEV_JSON.exists():
+        sibling = str(Path(path).with_name("dev.json"))
+        ok = push_file(host, sibling, DEV_JSON.read_bytes()) and ok
+    return ok
+
+
+def push_file(host: str, path: str, payload: bytes) -> bool:
+    remote_dir = str(Path(path).parent)
+    command = [
+        "ssh",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=5",
+        host,
+        f"mkdir -p {shlex.quote(remote_dir)} && cat > {shlex.quote(path)}",
+    ]
+    try:
+        result = subprocess.run(
+            command,
+            input=payload,
+            capture_output=True,
+            timeout=20,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0
 
 
 # --------------------------------------------------------------------------
@@ -923,7 +1273,11 @@ def main() -> int:
     )
     parser.add_argument("--quiet", action="store_true", help="n'affiche rien en cas de succès")
     parser.add_argument(
-        "--setup-cookies", action="store_true",
+        "--no-push", action="store_true", help="ne synchronise pas usage.json vers le serveur"
+    )
+    parser.add_argument(
+        "--setup-cookies",
+        action="store_true",
         help="stocke interactivement les cookies de session Console (go/status)",
     )
     parser.add_argument("--timeout", type=float, default=15.0)
@@ -958,7 +1312,9 @@ def main() -> int:
             raw = fetch_usage(api_key, timeout=args.timeout)
             # Source vérifiée : go/status (coûts exacts) prime sur l'API usage.
             cookie, org = read_console_cookies()
-            go_status = fetch_go_status(cookie, org, timeout=args.timeout) if cookie and org else None
+            go_status = (
+                fetch_go_status(cookie, org, timeout=args.timeout) if cookie and org else None
+            )
             if go_status:
                 for name in WINDOWS:
                     if name in go_status and "percent" in go_status[name]:
@@ -993,6 +1349,13 @@ def main() -> int:
             print(f"notification: {type(exc).__name__}: {exc}", file=sys.stderr)
 
     USAGE_JSON.write_text(json.dumps(payload, ensure_ascii=False, indent=1))
+
+    target = None if args.no_push else push_target()
+    if target:
+        with contextlib.suppress(Exception):
+            update_dev_days()
+        if not push_usage(target):
+            print("push: synchronisation du serveur indisponible", file=sys.stderr)
 
     if args.json:
         print(json.dumps(payload, ensure_ascii=False, indent=1))
