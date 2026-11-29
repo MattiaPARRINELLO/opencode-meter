@@ -151,8 +151,13 @@ def build_context(payload: dict, day: dict) -> dict:
         for entry in payload.get("monthly_series") or []
     }
     day_date = str(day.get("date"))
-    index = next((i for i, item in enumerate(days) if item.get("date") == day_date), len(days) - 1)
-    previous = [item for item in days[:index] if (item.get("tokens") or 0) > 0][-7:]
+    # La journée du relevé (0 h) est encore vide : on ne compare qu'à l'historique.
+    history = [item for item in days if str(item.get("date")) <= day_date]
+    index = next(
+        (i for i, item in enumerate(history) if item.get("date") == day_date),
+        len(history) - 1,
+    )
+    previous = [item for item in history[:index] if (item.get("tokens") or 0) > 0][-7:]
     baseline = sum(item["tokens"] for item in previous) / len(previous) if previous else None
 
     dow = (Date.fromisoformat(day_date).weekday() + 1) % 7
@@ -160,7 +165,7 @@ def build_context(payload: dict, day: dict) -> dict:
     weekday_avg = float(weekday[dow]["tokens"]) if len(weekday) == 7 else None
     weekday_factor = float(weekday[dow]["factor"]) if len(weekday) == 7 else None
 
-    ranked = sorted(days, key=lambda item: item.get("tokens") or 0, reverse=True)
+    ranked = sorted(history, key=lambda item: item.get("tokens") or 0, reverse=True)
     rank = 1 + next((i for i, item in enumerate(ranked) if item.get("date") == day_date), 0)
 
     free_day = int(day.get("free_tokens") or 0)
@@ -173,7 +178,7 @@ def build_context(payload: dict, day: dict) -> dict:
     today_local = datetime.now().astimezone().date()
     fresh = generated_local is not None and generated_local.date() == today_local
     stall_hours = None
-    if generated_local is not None:
+    if generated_local is not None and day_date != today_local.isoformat():
         missing = (day_end - generated_local).total_seconds() / 3600
         if missing > 0.5:
             stall_hours = missing
@@ -199,8 +204,8 @@ def build_context(payload: dict, day: dict) -> dict:
         "vs_weekday": (paid_day / weekday_avg) if weekday_avg else None,
         "free_share": (free_day / total_day) if total_day else 0.0,
         "rank": rank,
-        "rank_total": len(days),
-        "days": days,
+        "rank_total": len(history),
+        "days": history,
         "weekday_profile": weekday,
         "monthly": monthly,
         "weekly": weekly,
@@ -281,6 +286,12 @@ def render_text(ctx: dict) -> str:
         lines.append(
             f"Projection         : {fmt_pct(month.get('projected_percent', 0), 0)} "
             f"({STATE_LABELS.get(ctx['month_state'], ctx['month_state'])})"
+        )
+    free_month = float(ctx["stats"].get("free_share") or 0.0)
+    if free_month > 0:
+        lines.append(
+            f"Gratuits (30 j)    : {fmt_pct(free_month * 100, 0)} des tokens, "
+            f"{fmt_int(float(ctx['stats'].get('free_tokens') or 0))} hors quota"
         )
     stats = ctx["stats"]
     if ctx["fresh"] and stats.get("today_budget_percent") is not None:
@@ -446,7 +457,14 @@ def render_html(ctx: dict) -> str:
     if budget_bits:
         month_rows.append(
             f'<div style="font-size:13px;color:{INK};margin-top:10px">'
-            f"Budget du mois à dépenser : " + " · ".join(budget_bits) + "</div>"
+            f"Budget restant : " + " · ".join(budget_bits) + "</div>"
+        )
+    free_month = float(stats.get("free_share") or 0.0)
+    if free_month > 0:
+        month_rows.append(
+            f'<div style="font-size:12px;color:{MUTED};margin-top:8px">'
+            f"Sur 30 jours, {fmt_pct(free_month * 100, 0)} de tes tokens viennent des "
+            f"modèles gratuits ({fmt_m(float(stats.get('free_tokens') or 0))} hors quota).</div>"
         )
 
     weekdays = ctx["weekday_profile"]
@@ -464,7 +482,9 @@ def render_html(ctx: dict) -> str:
                 f"background:{ACCENT if current else '#c7d7f7'};border-radius:4px;"
                 f'margin-bottom:4px"></div>'
                 f'<div style="font-size:10px;color:{MUTED}">'
-                f"{DOW_NAMES[dow][:3]}</div></td>"
+                f"{DOW_NAMES[dow][:3]}</div>"
+                f'<div style="font-size:10px;color:{ACCENT if current else MUTED};'
+                f'font-weight:{"700" if current else "400"}">{fmt_ratio(factor)}</div></td>'
             )
         profile_rows = (
             '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
