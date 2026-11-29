@@ -35,10 +35,38 @@ HOME = Path.home()
 CACHE_DIR = HOME / ".cache/opencode-meter"
 STATE_DB = CACHE_DIR / "history.sqlite"
 USAGE_JSON = CACHE_DIR / "usage.json"
+DEV_JSON = CACHE_DIR / "dev.json"
 CONSOLE_COOKIES = CACHE_DIR / "console_cookies.json"
 CONFIG_JSON = HOME / ".config/opencode-meter/config.json"
 OPENCODE_ACCOUNT = HOME / ".local/share/opencode/account.json"
 OPENCODE_DB = HOME / ".local/share/opencode/opencode.db"
+
+# Comptage des lignes : les lockfiles, bundles et fichiers générés faussent
+# complètement le total (un commit de dépendances vendoriées pèse des centaines
+# de milliers de lignes). On ne garde que du code écrit à la main.
+NOISE_SUFFIXES = (
+    ".lock",
+    ".min.js",
+    ".min.css",
+    ".map",
+    ".snap",
+    ".svg",
+    ".snapshots",
+)
+NOISE_PARTS = {
+    "node_modules",
+    "vendor",
+    "dist",
+    "build",
+    ".venv",
+    "venv",
+    "target",
+    "Pods",
+    "__snapshots__",
+    "coverage",
+    "third_party",
+}
+DEV_MAX_DEPTH = 3
 
 # Budget du jour : 100 % = pile dans les temps. Tant qu'il est respecté, le
 # quota tient jusqu'au reset : seul un dépassement du budget du jour alerte.
@@ -548,6 +576,20 @@ def local_stats(days: int = 28, month_days: int = 30, chart_days: int = 14) -> d
             directories = {
                 row[0]: row[1] for row in con.execute("SELECT id, directory FROM session_v2")
             }
+            # Sessions de dev : comptage et titres, pour le résumé.
+            sessions_daily = con.execute(
+                """SELECT date(time_updated/1000,'unixepoch','localtime') AS d, COUNT(*)
+                   FROM session_v2 GROUP BY d"""
+            ).fetchall()
+            session_titles = con.execute(
+                """SELECT date(time_updated/1000,'unixepoch','localtime') AS d,
+                          COALESCE(title, ''), 
+                          COALESCE(tokens_input,0)+COALESCE(tokens_output,0)+COALESCE(tokens_reasoning,0)
+                   FROM session_v2
+                   WHERE time_updated >= ? AND COALESCE(title, '') <> ''
+                   ORDER BY 3 DESC""",
+                (month_ms,),
+            ).fetchall()
             projects = con.execute(
                 """SELECT directory,
                           SUM(tokens_input + tokens_output + tokens_reasoning) AS t
@@ -648,12 +690,22 @@ def local_stats(days: int = 28, month_days: int = 30, chart_days: int = 14) -> d
     ]
 
     # Détail des derniers jours, utilisé par le résumé quotidien.
+    sessions_by_day = {day: int(count or 0) for day, count in sessions_daily if day}
+    titles_by_day: dict[str, list[dict]] = {}
+    for day, title, tokens in session_titles:
+        if not day:
+            continue
+        bucket = titles_by_day.setdefault(day, [])
+        if len(bucket) < 3:
+            bucket.append({"title": title, "tokens": int(tokens or 0)})
     result["days"] = [
         {
             "date": entry["date"],
             "tokens": entry["tokens"],
             "free_tokens": free_daily.get(entry["date"], 0),
             "messages": messages_daily.get(entry["date"], 0),
+            "sessions": sessions_by_day.get(entry["date"], 0),
+            "top_sessions": titles_by_day.get(entry["date"], []),
             "peak_hour": peak_daily.get(entry["date"], (None, 0))[0],
             "models": [
                 {"name": name, "tokens": tokens}
@@ -797,6 +849,135 @@ def add_today_budget(payload: dict, stats: dict, now: datetime) -> None:
 
 
 # --------------------------------------------------------------------------
+# Statistiques de dev (lignes commitées, sessions)
+# --------------------------------------------------------------------------
+
+
+def dev_config() -> dict:
+    with contextlib.suppress(OSError, ValueError, AttributeError, TypeError):
+        data = json.loads(CONFIG_JSON.read_text())
+        dev = data.get("dev")
+        if isinstance(dev, dict):
+            return dev
+    return {}
+
+
+def find_repos() -> list[Path]:
+    """Dépôts Git sous les racines configurées, sans les dossiers ignorés."""
+    config = dev_config()
+    roots = [Path(p).expanduser() for p in (config.get("roots") or ["~/Documents/dev"])]
+    skip = set(config.get("exclude") or ["forks", "archives"])
+    repos = []
+    for root in roots:
+        if not root.is_dir():
+            continue
+        stack = [(root, 0)]
+        while stack:
+            path, depth = stack.pop()
+            if (path / ".git").exists():
+                repos.append(path)
+                continue
+            if depth >= DEV_MAX_DEPTH:
+                continue
+            with contextlib.suppress(OSError):
+                for child in path.iterdir():
+                    if not child.is_dir() or child.name.startswith("."):
+                        continue
+                    if child.name in skip:
+                        continue
+                    stack.append((child, depth + 1))
+    return sorted(repos)
+
+
+def is_noise_path(path: str) -> bool:
+    lowered = path.lower()
+    if lowered.endswith(NOISE_SUFFIXES):
+        return True
+    return any(part in NOISE_PARTS for part in Path(lowered).parts)
+
+
+def git_day_lines(repo: Path, day_start: datetime, day_end: datetime) -> dict:
+    """Lignes ajoutées/supprimées ce jour dans un dépôt, toutes branches locales."""
+    command = [
+        "git",
+        "-C",
+        str(repo),
+        "log",
+        "--all",
+        "--since",
+        day_start.isoformat(),
+        "--until",
+        day_end.isoformat(),
+        "--pretty=tformat:",
+        "--numstat",
+    ]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=30, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return {"added": 0, "removed": 0, "files": 0}
+    if result.returncode != 0:
+        return {"added": 0, "removed": 0, "files": 0}
+    added = removed = files = 0
+    for line in result.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) != 3:
+            continue
+        raw_added, raw_removed, path = parts
+        if not raw_added.isdigit() or not raw_removed.isdigit():
+            continue
+        if is_noise_path(path):
+            continue
+        added += int(raw_added)
+        removed += int(raw_removed)
+        files += 1
+    return {"added": added, "removed": removed, "files": files}
+
+
+def scan_dev_day(day) -> dict:
+    start = datetime(day.year, day.month, day.day).astimezone()
+    end = start + timedelta(days=1)
+    total = {"added": 0, "removed": 0, "files": 0, "repos": []}
+    for repo in find_repos():
+        stats = git_day_lines(repo, start, end)
+        if not stats["added"] and not stats["removed"]:
+            continue
+        total["added"] += stats["added"]
+        total["removed"] += stats["removed"]
+        total["files"] += stats["files"]
+        total["repos"].append({"name": _project_label(str(repo)), **stats})
+    total["repos"].sort(key=lambda item: item["added"] + item["removed"], reverse=True)
+    total["repos"] = total["repos"][:5]
+    return total
+
+
+def update_dev_days(lookback: int = 3) -> dict:
+    """Complète dev.json pour les derniers jours, une seule fois par jour.
+
+    Tourne à chaque relevé mais ne rescanne pas un jour déjà connu : au pire
+    trois jours sont calculés au premier lancement, puis un seul par nuit.
+    """
+    data: dict = {"generated_at": None, "days": {}}
+    with contextlib.suppress(OSError, ValueError, AttributeError):
+        loaded = json.loads(DEV_JSON.read_text())
+        if isinstance(loaded.get("days"), dict):
+            data = loaded
+    today = datetime.now().astimezone().date()
+    changed = False
+    for offset in range(1, lookback + 1):
+        day = today - timedelta(days=offset)
+        key = day.isoformat()
+        if key in data["days"]:
+            continue
+        data["days"][key] = scan_dev_day(day)
+        changed = True
+    if changed:
+        data["generated_at"] = datetime.now(UTC).isoformat()
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        DEV_JSON.write_text(json.dumps(data, ensure_ascii=False, indent=1))
+    return data
+
+
+# --------------------------------------------------------------------------
 # Synchronisation vers un serveur (résumé quotidien par mail)
 # --------------------------------------------------------------------------
 
@@ -814,8 +995,16 @@ def push_target() -> tuple[str, str] | None:
 
 
 def push_usage(target: tuple[str, str]) -> bool:
-    """Copie usage.json sur le serveur. Au mieux : un échec ne casse jamais le relevé."""
+    """Copie usage.json et dev.json sur le serveur. Au mieux, sans jamais échouer."""
     host, path = target
+    ok = push_file(host, path, USAGE_JSON.read_bytes())
+    if DEV_JSON.exists():
+        sibling = str(Path(path).with_name("dev.json"))
+        ok = push_file(host, sibling, DEV_JSON.read_bytes()) and ok
+    return ok
+
+
+def push_file(host: str, path: str, payload: bytes) -> bool:
     remote_dir = str(Path(path).parent)
     command = [
         "ssh",
@@ -829,7 +1018,7 @@ def push_usage(target: tuple[str, str]) -> bool:
     try:
         result = subprocess.run(
             command,
-            input=USAGE_JSON.read_bytes(),
+            input=payload,
             capture_output=True,
             timeout=20,
             check=False,
@@ -1119,8 +1308,11 @@ def main() -> int:
     USAGE_JSON.write_text(json.dumps(payload, ensure_ascii=False, indent=1))
 
     target = None if args.no_push else push_target()
-    if target and not push_usage(target):
-        print("push: synchronisation du serveur indisponible", file=sys.stderr)
+    if target:
+        with contextlib.suppress(Exception):
+            update_dev_days()
+        if not push_usage(target):
+            print("push: synchronisation du serveur indisponible", file=sys.stderr)
 
     if args.json:
         print(json.dumps(payload, ensure_ascii=False, indent=1))
