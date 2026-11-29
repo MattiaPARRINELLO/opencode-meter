@@ -2,7 +2,8 @@
 """Résumé quotidien OpenCode Meter : rendu texte + HTML, envoi par mail.
 
 Lit le usage.json produit par collect.py (localement ou sur un serveur après
-push) et raconte la journée écoulée : tokens, quota, habitudes, modèles gratuits.
+push) et raconte la journée écoulée : tokens, quota, habitudes, modèles gratuits,
+puis l'activité de dev (fils T3, commits, lignes, PR et issues GitHub).
 Aucune dépendance hors bibliothèque standard, compatible Python 3.9.
 """
 
@@ -321,8 +322,9 @@ def build_context(
         "rank": rank,
         "rank_total": len(history),
         "days": history,
-        "sessions": int(day.get("sessions") or 0),
-        "top_sessions": day.get("top_sessions") or [],
+        "threads": int(day.get("threads") or 0),
+        "runs": int(day.get("runs") or 0),
+        "top_threads": _clean_threads(day.get("top_threads")),
         "dev": dev,
         "github": github,
         "weekday_profile": weekday,
@@ -335,14 +337,26 @@ def build_context(
     }
 
 
+def _clean_threads(threads) -> list[dict]:
+    """T3 range parfois les fils sans projet dans un projet nommé « No project »."""
+    cleaned = []
+    for thread in threads or []:
+        project = thread.get("project") or ""
+        if project == "No project":
+            project = ""
+        cleaned.append({**thread, "project": project})
+    return cleaned
+
+
 def dev_summary(ctx: dict) -> dict:
     """Regroupe sessions, lignes locales et activité GitHub pour le rendu."""
     dev = ctx.get("dev") or {}
     gh = ctx.get("github") or {}
     repos = [item.get("name") for item in dev.get("repos") or [] if item.get("name")]
     return {
-        "sessions": ctx.get("sessions") or 0,
-        "top_sessions": ctx.get("top_sessions") or [],
+        "threads": ctx.get("threads") or 0,
+        "runs": ctx.get("runs") or 0,
+        "top_threads": ctx.get("top_threads") or [],
         "added": int(dev.get("added") or 0),
         "removed": int(dev.get("removed") or 0),
         "files": int(dev.get("files") or 0),
@@ -361,7 +375,7 @@ def dev_summary(ctx: dict) -> dict:
 
 def has_dev(summary: dict) -> bool:
     return bool(
-        summary["sessions"]
+        summary["threads"]
         or summary["added"]
         or summary["removed"]
         or summary["commits"]
@@ -430,8 +444,8 @@ def render_text(ctx: dict) -> str:
     summary = dev_summary(ctx)
     if has_dev(summary):
         lines.append("")
-        if summary["sessions"]:
-            lines.append(f"Sessions           : {summary['sessions']}")
+        if summary["threads"]:
+            lines.append(f"Fils T3            : {summary['threads']} ({summary['runs']} runs)")
         if summary["added"] or summary["removed"]:
             lines.append(
                 f"Lignes commitées   : +{fmt_int(summary['added'])} / "
@@ -451,8 +465,9 @@ def render_text(ctx: dict) -> str:
             )
         if summary["repos"]:
             lines.append(f"Dépôts             : {', '.join(summary['repos'][:3])}")
-        for session in summary["top_sessions"][:3]:
-            lines.append(f"  · {session['title']} ({fmt_m(session['tokens'])})")
+        for thread in summary["top_threads"][:3]:
+            project = f" · {thread['project']}" if thread.get("project") else ""
+            lines.append(f"  · {thread['title']}{project} ({thread['runs']} runs)")
 
     month = ctx["monthly"]
     if month:
@@ -600,8 +615,8 @@ def dev_section(ctx: dict) -> str:
         return ""
     unknown = "?"
     cells = []
-    if summary["sessions"]:
-        cells.append(metric("Sessions", fmt_int(summary["sessions"])))
+    if summary["threads"]:
+        cells.append(metric("Fils T3", fmt_int(summary["threads"]), f"{summary['runs']} runs"))
     if summary["added"] or summary["removed"]:
         cells.append(
             metric(
@@ -639,15 +654,16 @@ def dev_section(ctx: dict) -> str:
             f'<div style="font-size:12px;color:{MUTED};margin-top:2px">'
             f"Dépôts : {', '.join(summary['repos'][:4])}</div>"
         )
-    if summary["top_sessions"]:
+    if summary["top_threads"]:
         items = "".join(
-            f'<li style="margin:2px 0;font-size:12px;color:{INK}">{session["title"]}'
-            f' <span style="color:{MUTED}">· {fmt_m(session["tokens"])}</span></li>'
-            for session in summary["top_sessions"][:3]
+            f'<li style="margin:2px 0;font-size:12px;color:{INK}">{thread["title"]}'
+            f' <span style="color:{MUTED}">· {thread["project"] + " · " if thread.get("project") else ""}'
+            f"{thread['runs']} runs</span></li>"
+            for thread in summary["top_threads"][:3]
         )
         body += (
             f'<div style="font-size:11px;letter-spacing:.06em;text-transform:uppercase;'
-            f'color:{MUTED};font-weight:600;margin-top:10px">Sessions du jour</div>'
+            f'color:{MUTED};font-weight:600;margin-top:10px">Fils les plus actifs</div>'
             f'<ul style="margin:4px 0 0;padding-left:18px">{items}</ul>'
         )
     return section("Ta journée de dev", body, "GitHub + commits locaux, hors lockfiles")

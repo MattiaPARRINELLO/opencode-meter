@@ -40,6 +40,7 @@ CONSOLE_COOKIES = CACHE_DIR / "console_cookies.json"
 CONFIG_JSON = HOME / ".config/opencode-meter/config.json"
 OPENCODE_ACCOUNT = HOME / ".local/share/opencode/account.json"
 OPENCODE_DB = HOME / ".local/share/opencode/opencode.db"
+T3_DB = HOME / ".t3/userdata/statev2.sqlite"
 
 # Comptage des lignes : les lockfiles, bundles et fichiers générés faussent
 # complètement le total (un commit de dépendances vendoriées pèse des centaines
@@ -522,6 +523,58 @@ def _project_label(directory: str) -> str:
     return Path(directory).name or directory
 
 
+def t3_threads_daily(since_day: str) -> dict[str, dict]:
+    """Fils et runs par jour depuis la base de T3 Code (statev2.sqlite).
+
+    Les « sessions » visibles dans T3 sont des fils (threads) ; un fil contient
+    plusieurs runs. C'est cette base qui fait référence, pas les sessions
+    internes du provider opencode.
+    """
+    stats: dict[str, dict] = {}
+    if not T3_DB.exists():
+        return stats
+    try:
+        con = sqlite3.connect(f"file:{T3_DB}?mode=ro", uri=True, timeout=3)
+        try:
+            for day, runs, threads in con.execute(
+                """SELECT date(requested_at,'localtime') AS d, COUNT(*),
+                          COUNT(DISTINCT thread_id)
+                   FROM orchestration_v2_projection_runs
+                   WHERE requested_at >= ? GROUP BY d""",
+                (since_day,),
+            ):
+                if day:
+                    stats[day] = {
+                        "runs": int(runs or 0),
+                        "threads": int(threads or 0),
+                        "top_threads": [],
+                    }
+            rows = con.execute(
+                """SELECT date(r.requested_at,'localtime') AS d,
+                          COALESCE(t.title, '(sans titre)') AS title,
+                          COALESCE(p.title, '') AS project,
+                          COUNT(*) AS runs
+                   FROM orchestration_v2_projection_runs r
+                   JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id
+                   LEFT JOIN projection_projects p ON p.project_id = t.project_id
+                   WHERE r.requested_at >= ?
+                   GROUP BY d, r.thread_id
+                   ORDER BY runs DESC""",
+                (since_day,),
+            ).fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return stats
+    for day, title, project, runs in rows:
+        entry = stats.setdefault(day, {"runs": 0, "threads": 0, "top_threads": []})
+        if len(entry["top_threads"]) < 3:
+            entry["top_threads"].append(
+                {"title": title, "project": project, "runs": int(runs or 0)}
+            )
+    return stats
+
+
 def local_stats(days: int = 28, month_days: int = 30, chart_days: int = 14) -> dict:
     """Tokens par jour, modèles, projets et heures de consommation."""
     result = {
@@ -576,20 +629,6 @@ def local_stats(days: int = 28, month_days: int = 30, chart_days: int = 14) -> d
             directories = {
                 row[0]: row[1] for row in con.execute("SELECT id, directory FROM session_v2")
             }
-            # Sessions de dev : comptage et titres, pour le résumé.
-            sessions_daily = con.execute(
-                """SELECT date(time_updated/1000,'unixepoch','localtime') AS d, COUNT(*)
-                   FROM session_v2 GROUP BY d"""
-            ).fetchall()
-            session_titles = con.execute(
-                """SELECT date(time_updated/1000,'unixepoch','localtime') AS d,
-                          COALESCE(title, ''), 
-                          COALESCE(tokens_input,0)+COALESCE(tokens_output,0)+COALESCE(tokens_reasoning,0)
-                   FROM session_v2
-                   WHERE time_updated >= ? AND COALESCE(title, '') <> ''
-                   ORDER BY 3 DESC""",
-                (month_ms,),
-            ).fetchall()
             projects = con.execute(
                 """SELECT directory,
                           SUM(tokens_input + tokens_output + tokens_reasoning) AS t
@@ -690,22 +729,12 @@ def local_stats(days: int = 28, month_days: int = 30, chart_days: int = 14) -> d
     ]
 
     # Détail des derniers jours, utilisé par le résumé quotidien.
-    sessions_by_day = {day: int(count or 0) for day, count in sessions_daily if day}
-    titles_by_day: dict[str, list[dict]] = {}
-    for day, title, tokens in session_titles:
-        if not day:
-            continue
-        bucket = titles_by_day.setdefault(day, [])
-        if len(bucket) < 3:
-            bucket.append({"title": title, "tokens": int(tokens or 0)})
     result["days"] = [
         {
             "date": entry["date"],
             "tokens": entry["tokens"],
             "free_tokens": free_daily.get(entry["date"], 0),
             "messages": messages_daily.get(entry["date"], 0),
-            "sessions": sessions_by_day.get(entry["date"], 0),
-            "top_sessions": titles_by_day.get(entry["date"], []),
             "peak_hour": peak_daily.get(entry["date"], (None, 0))[0],
             "models": [
                 {"name": name, "tokens": tokens}
@@ -726,6 +755,14 @@ def local_stats(days: int = 28, month_days: int = 30, chart_days: int = 14) -> d
         }
         for entry in result["tokens"]
     ]
+
+    # Fils et runs T3 : la référence pour l'activité de dev.
+    t3 = t3_threads_daily(result["days"][0]["date"]) if result["days"] else {}
+    for entry in result["days"]:
+        extra = t3.get(entry["date"]) or {}
+        entry["threads"] = extra.get("threads", 0)
+        entry["runs"] = extra.get("runs", 0)
+        entry["top_threads"] = extra.get("top_threads", [])
 
     today = datetime.now().strftime("%Y-%m-%d")
     if result["tokens"] and result["tokens"][-1]["date"] == today:

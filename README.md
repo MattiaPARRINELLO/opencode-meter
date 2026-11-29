@@ -37,8 +37,8 @@ et par projet, profil hebdomadaire.
   jour est dépassé (ou le quota épuisé).
 - **Résumé quotidien** : à 0 h 15, un mail récapitule la journée écoulée (tokens,
   comparaison à tes habitudes, part des modèles gratuits, modèles et projets du
-  jour, budget de demain). Il ajoute une **journée de dev** : sessions, lignes
-  commitées, commits, PR ouvertes et mergées, issues ouvertes et fermées. Il est
+  jour, budget de demain). Il ajoute une **journée de dev** : fils T3 et runs,
+  lignes commitées, commits, PR ouvertes et mergées, issues ouvertes et fermées. Il est
   produit par un serveur à partir du `usage.json` et du `dev.json` poussés par le
   PC, donc il arrive même si le PC est éteint.
 - **CLI** : `opencode-meter` affiche les mêmes données dans le terminal.
@@ -158,7 +158,7 @@ Le bloc « Ta journée de dev » mélange trois sources :
 
 | Donnée | Source | Où |
 |---|---|---|
-| sessions, messages, titres | `opencode.db` | PC |
+| fils T3, runs, projets, titres | `~/.t3/userdata/statev2.sqlite` | PC |
 | commits, lignes +/- et fichiers | `git log --all --numstat` sur les dépôts de `dev.roots` | PC |
 | PR, issues, reviews | API GitHub | serveur (token) |
 

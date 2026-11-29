@@ -150,16 +150,20 @@ def test_dev_summary_and_section():
         "reviews": 1,
     }
     day = dict(
-        day, sessions=6, top_sessions=[{"title": "Migrer module emails", "tokens": 1_000_000}]
+        day,
+        threads=6,
+        runs=42,
+        top_threads=[{"title": "Migrer module emails", "project": "personalbrain", "runs": 12}],
     )
     ctx = report.build_context(payload, day, dev=dev, github=github)
     summary = report.dev_summary(ctx)
-    assert summary["sessions"] == 6
+    assert summary["threads"] == 6
+    assert summary["runs"] == 42
     assert summary["added"] == 1234
     assert summary["prs_merged"] == 2
     assert report.has_dev(summary)
     text = report.render_text(ctx)
-    assert "Sessions" in text
+    assert "Fils T3" in text
     assert "13 mergées" not in text
     html = report.render_html(ctx)
     assert "Ta journée de dev" in html
