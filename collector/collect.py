@@ -897,7 +897,7 @@ def is_noise_path(path: str) -> bool:
 
 
 def git_day_lines(repo: Path, day_start: datetime, day_end: datetime) -> dict:
-    """Lignes ajoutées/supprimées ce jour dans un dépôt, toutes branches locales."""
+    """Commits et lignes du jour dans un dépôt, toutes branches locales."""
     command = [
         "git",
         "-C",
@@ -908,15 +908,15 @@ def git_day_lines(repo: Path, day_start: datetime, day_end: datetime) -> dict:
         day_start.isoformat(),
         "--until",
         day_end.isoformat(),
-        "--pretty=tformat:",
+        "--pretty=tformat:%x01",
         "--numstat",
     ]
     try:
         result = subprocess.run(command, capture_output=True, text=True, timeout=30, check=False)
     except (OSError, subprocess.SubprocessError):
-        return {"added": 0, "removed": 0, "files": 0}
+        return {"added": 0, "removed": 0, "files": 0, "commits": 0}
     if result.returncode != 0:
-        return {"added": 0, "removed": 0, "files": 0}
+        return {"added": 0, "removed": 0, "files": 0, "commits": 0}
     added = removed = files = 0
     for line in result.stdout.splitlines():
         parts = line.split("\t")
@@ -930,20 +930,26 @@ def git_day_lines(repo: Path, day_start: datetime, day_end: datetime) -> dict:
         added += int(raw_added)
         removed += int(raw_removed)
         files += 1
-    return {"added": added, "removed": removed, "files": files}
+    return {
+        "added": added,
+        "removed": removed,
+        "files": files,
+        "commits": result.stdout.count("\x01"),
+    }
 
 
 def scan_dev_day(day) -> dict:
     start = datetime(day.year, day.month, day.day).astimezone()
     end = start + timedelta(days=1)
-    total = {"added": 0, "removed": 0, "files": 0, "repos": []}
+    total = {"added": 0, "removed": 0, "files": 0, "commits": 0, "repos": []}
     for repo in find_repos():
         stats = git_day_lines(repo, start, end)
-        if not stats["added"] and not stats["removed"]:
+        if not stats["added"] and not stats["removed"] and not stats["commits"]:
             continue
         total["added"] += stats["added"]
         total["removed"] += stats["removed"]
         total["files"] += stats["files"]
+        total["commits"] += stats["commits"]
         total["repos"].append({"name": _project_label(str(repo)), **stats})
     total["repos"].sort(key=lambda item: item["added"] + item["removed"], reverse=True)
     total["repos"] = total["repos"][:5]

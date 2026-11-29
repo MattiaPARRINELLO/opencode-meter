@@ -159,8 +159,8 @@ Le bloc « Ta journée de dev » mélange trois sources :
 | Donnée | Source | Où |
 |---|---|---|
 | sessions, messages, titres | `opencode.db` | PC |
-| lignes +/- et fichiers | `git log --numstat` sur les dépôts de `dev.roots` | PC |
-| commits, PR, issues | API GitHub | serveur (token) |
+| commits, lignes +/- et fichiers | `git log --all --numstat` sur les dépôts de `dev.roots` | PC |
+| PR, issues, reviews | API GitHub | serveur (token) |
 
 Les lignes ignorent lockfiles, bundles, `vendor/`, `dist/` et autres fichiers
 générés, sinon un seul commit de dépendances fausse tout le total. Les dépôts

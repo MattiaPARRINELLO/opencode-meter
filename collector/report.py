@@ -346,8 +346,11 @@ def dev_summary(ctx: dict) -> dict:
         "added": int(dev.get("added") or 0),
         "removed": int(dev.get("removed") or 0),
         "files": int(dev.get("files") or 0),
+        "commits": int(dev["commits"])
+        if isinstance(dev.get("commits"), int)
+        else gh.get("commits"),
+        "commits_local": isinstance(dev.get("commits"), int),
         "repos": repos,
-        "commits": gh.get("commits"),
         "prs_opened": gh.get("prs_opened"),
         "prs_merged": gh.get("prs_merged"),
         "issues_opened": gh.get("issues_opened"),
@@ -435,11 +438,13 @@ def render_text(ctx: dict) -> str:
                 f"-{fmt_int(summary['removed'])} sur {fmt_int(summary['files'])} fichiers"
             )
         if summary["commits"] is not None:
+            source = "branches locales" if summary["commits_local"] else "branche par défaut"
+            lines.append(f"Commits            : {summary['commits']} ({source})")
+        if summary["prs_opened"] is not None:
             merged = summary["prs_merged"]
             closed = summary["issues_closed"]
             lines.append(
-                f"GitHub             : {summary['commits']} commits · "
-                f"{summary['prs_opened'] or 0} PR ouvertes"
+                f"GitHub             : {summary['prs_opened']} PR ouvertes"
                 f" ({merged if merged is not None else '?'} mergées) · "
                 f"{summary['issues_opened'] or 0} issues ouvertes"
                 f" ({closed if closed is not None else '?'} fermées)"
@@ -606,7 +611,8 @@ def dev_section(ctx: dict) -> str:
             )
         )
     if summary["commits"] is not None:
-        cells.append(metric("Commits", fmt_int(summary["commits"])))
+        note = "branches locales" if summary["commits_local"] else "branche par défaut"
+        cells.append(metric("Commits", fmt_int(summary["commits"]), note))
     if summary["prs_opened"] is not None:
         merged = unknown if summary["prs_merged"] is None else summary["prs_merged"]
         cells.append(metric("PR ouvertes", fmt_int(summary["prs_opened"]), f"{merged} mergées"))
